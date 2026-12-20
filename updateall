@@ -1,0 +1,631 @@
+#!/usr/bin/python3
+"""Check everything on this PC for updates, choose what to install, and run it.
+
+Each updater runs in the normal terminal, so password prompts, package questions
+and build output behave as if you had typed the command yourself.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import termios
+import time
+import tomllib
+import tty
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+try:
+    from rich.console import Console, Group
+    from rich.live import Live
+    from rich.padding import Padding
+    from rich.table import Table
+    from rich.text import Text
+except ImportError:
+    sys.exit('updateall needs python-rich. Install it with: sudo pacman -S python-rich')
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or HOME / '.config') / 'updateall/config.toml'
+SDK = next((p for p in (Path(os.environ.get('ANDROID_HOME') or '/opt/android-sdk'), HOME / 'Android/Sdk')
+            if p.is_dir()), Path('/opt/android-sdk'))
+SDKMANAGER = SDK / 'cmdline-tools/latest/bin/sdkmanager'
+CAELESTIA_DOTS = HOME / '.local/state/caelestia/dots'
+BUN = HOME / '.bun/bin/bun'
+CLAUDE = HOME / '.local/bin/claude'
+SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+
+
+class CheckError(Exception):
+    """A check could not finish. Shown instead of claiming that nothing is available."""
+
+
+@dataclass
+class Update:
+    name: str
+    old: str = ''
+    new: str = ''
+
+
+@dataclass
+class Source:
+    """One updater: how to look for updates, and the commands that install them."""
+    name: str
+    check: Callable[[], list[Update]]
+    commands: Callable[[list[Update]], list[list[str]]]
+    note: str = ''
+    optional: bool = False  # Never selected for you.
+    updates: list[Update] = field(default_factory=list)
+    state: str = 'checking'  # checking, ready, current, failed
+    error: str = ''
+    selected: bool = False
+    result: str = ''  # done, failed, stopped, skipped
+
+
+def capture(*args: str | Path, ok: tuple[int, ...] = (0,), timeout: int = 90,
+            env: dict[str, str] | None = None) -> str:
+    try:
+        proc = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL, env={**os.environ, 'LC_ALL': 'C.UTF-8', **(env or {})})
+    except subprocess.TimeoutExpired:
+        raise CheckError('timed out') from None
+    except OSError as error:
+        raise CheckError(str(error)) from None
+    if proc.returncode not in ok:
+        lines = (proc.stderr.strip() or proc.stdout.strip()).splitlines()
+        raise CheckError(lines[-1] if lines else f'exit code {proc.returncode}')
+    # Several tools use one exit code for both "nothing new" and "no network".
+    if proc.returncode and not proc.stdout.strip():
+        errors = [line for line in proc.stderr.splitlines() if 'error' in line.lower()]
+        if errors:
+            raise CheckError(errors[0].strip())
+    return proc.stdout
+
+
+def fetch(url: str) -> bytes:
+    try:
+        request = urllib.request.Request(url, headers={'User-Agent': 'updateall'})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.read()
+    except OSError as error:
+        raise CheckError(str(error)) from None
+
+
+@dataclass
+class Config:
+    skip: list[str] = field(default_factory=list)        # Source names to hide.
+    npm_pinned: list[str] = field(default_factory=list)  # npm packages to leave alone.
+    git_repos: list[str] = field(default_factory=list)   # Paths or globs of Git checkouts to pull.
+
+
+def load_config() -> Config:
+    try:
+        data = tomllib.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        return Config()
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        sys.exit(f'Could not read {CONFIG}: {error}')
+    for key, value in data.items():
+        if key not in Config.__dataclass_fields__:
+            sys.exit(f'{CONFIG}: unknown setting "{key}"')
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            sys.exit(f'{CONFIG}: "{key}" must be a list of strings')
+    return Config(**data)
+
+
+# --- Checks -------------------------------------------------------------------
+
+def parse_arrows(output: str) -> list[Update]:
+    """Read `name old -> new` lines from checkupdates and paru."""
+    return [Update(*m.groups()) for m in re.finditer(r'^(\S+) (\S+) -> (\S+)', output, re.M)]
+
+
+def check_pacman() -> list[Update]:
+    # checkupdates uses its own database copy and exits with 2 when nothing is new.
+    return parse_arrows(capture('checkupdates', ok=(0, 2)))
+
+
+def check_aur() -> list[Update]:
+    return parse_arrows(capture('paru', '-Qua', '--color=never', ok=(0, 1)))
+
+
+def check_flatpak() -> list[Update]:
+    out = capture('flatpak', 'remote-ls', '--updates', '--columns=name,version')
+    rows = (line.partition('\t') for line in out.splitlines() if line)
+    return [Update(name, new=version) for name, _, version in rows]
+
+
+def check_rust() -> list[Update]:
+    out = capture('rustup', 'check', ok=(0, 100))
+    return [Update(*m.groups()) for m in
+            re.finditer(r'^(\S+) - update available\s*:\s*(\S+).*?-> (\S+)', out, re.M | re.I)]
+
+
+def check_cargo() -> list[Update]:
+    updates = []
+    for name, old in re.findall(r'^(\S+) v([^\s:]+):', capture('cargo', 'install', '--list'), re.M):
+        key = name.lower()
+        prefix = {1: '1', 2: '2', 3: f'3/{key[0]}'}.get(len(key), f'{key[:2]}/{key[2:4]}')
+        versions = [json.loads(line) for line in fetch(f'https://index.crates.io/{prefix}/{key}').splitlines()]
+        stable = [v['vers'] for v in versions if not v['yanked'] and '-' not in v['vers']]
+        if stable and stable[-1] != old:
+            updates.append(Update(name, old, stable[-1]))
+    return updates
+
+
+def check_uv() -> list[Update]:
+    tools = Path(capture('uv', 'tool', 'dir').strip())
+    updates = []
+    for name, old, new in re.findall(r'^(\S+) v(\S+) \[latest: ([^\]]+)\]',
+                                     capture('uv', 'tool', 'list', '--outdated'), re.M):
+        receipt = tomllib.loads((tools / name / 'uv-receipt.toml').read_text())
+        # Tools installed from Git do not follow the released version reported here.
+        if not any('git' in r for r in receipt['tool']['requirements'] if r['name'] == name):
+            updates.append(Update(name, old, new))
+    return updates
+
+
+def npm_outdated(prefix: str) -> list[Update]:
+    out = capture('npm', 'outdated', '-g', '--prefix', prefix, '--json', ok=(0, 1))
+    found = json.loads(out or '{}')
+    if 'code' in found.get('error', {}):
+        raise CheckError(found['error'].get('summary') or found['error']['code'])
+    return [Update(name, item.get('current', ''), item['latest']) for name, item in found.items()]
+
+
+def check_npm_user(pinned: list[str]) -> list[Update]:
+    return [u for u in npm_outdated(str(HOME / '.local')) if u.name not in pinned]
+
+
+def check_npm_system(pinned: list[str]) -> list[Update]:
+    # pacman owns npm itself and its helpers.
+    def from_pacman(name: str) -> bool:
+        return subprocess.run(['pacman', '-Qqo', f'/usr/lib/node_modules/{name}'], capture_output=True).returncode == 0
+    return [u for u in npm_outdated('/usr') if u.name not in pinned and not from_pacman(u.name)]
+
+
+def npm_latest(binary: Path, package: str) -> list[Update]:
+    found = re.search(r'\d+\.\d+\.\d+', capture(binary, '--version'))
+    old, new = found.group() if found else '', capture('npm', 'view', package, 'version').strip()
+    return [] if old == new else [Update(binary.name, old, new)]
+
+
+def sdk_env() -> dict[str, str]:
+    """sdkmanager needs Java 17 or newer, which may not be the system default."""
+    java = Path('/usr/lib/jvm/java-17-openjdk')
+    return {'JAVA_HOME': str(java)} if 'JAVA_HOME' not in os.environ and java.is_dir() else {}
+
+
+def check_android() -> list[Update]:
+    out = capture(SDKMANAGER, '--list', env=sdk_env()).replace('\r', '\n')
+    _, _, section = out.partition('Available Updates:')
+    rows = [[cell.strip() for cell in line.split('|')] for line in section.splitlines() if line.count('|') == 2]
+    return [Update(*row) for row in rows if row[1][:1].isdigit()]
+
+
+def behind(repo: Path) -> Update | None:
+    old = capture('git', '-C', repo, 'rev-parse', 'HEAD').strip()
+    new = capture('git', '-C', repo, 'ls-remote', 'origin', 'HEAD',
+                  env={'GIT_TERMINAL_PROMPT': '0'}).split('\t')[0]
+    return None if old == new else Update(repo.name, old[:7], new[:7])
+
+
+def find_repos(patterns: list[str]) -> list[Path]:
+    paths = (Path(p) for pattern in patterns for p in sorted(glob.glob(os.path.expanduser(pattern))))
+    return [p for p in paths if (p / '.git').exists()]
+
+
+def check_repos(repos: list[Path]) -> list[Update]:
+    return [update for repo in repos if (update := behind(repo))]
+
+
+def check_caelestia() -> list[Update]:
+    update = behind(CAELESTIA_DOTS)
+    return [Update('Caelestia configuration', update.old, update.new)] if update else []
+
+
+def check_firmware() -> list[Update]:
+    # Exit code 2 means that no device has an update.
+    subprocess.run(['fwupdmgr', 'refresh'], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    devices = json.loads(capture('fwupdmgr', 'get-updates', '--json', ok=(0, 2)) or '{}').get('Devices', [])
+    return [Update(d.get('Name', 'Device'), d.get('Version', ''), d['Releases'][0].get('Version', ''))
+            for d in devices if d.get('Releases')]
+
+
+def sources(config: Config) -> list[Source]:
+    """Every updater whose tool is installed, in the order they should run."""
+    def has(*names: str) -> bool:
+        return all(shutil.which(n) for n in names)
+
+    repos = find_repos(config.git_repos)
+    by_name = {repo.name: repo for repo in repos}
+    candidates = [
+        (has('checkupdates'), Source('Arch packages', check_pacman, lambda _: [['sudo', 'pacman', '-Syu']])),
+        (has('paru'), Source('AUR packages', check_aur, lambda _: [['paru', '--sudoloop', '-Sua']])),
+        (has('flatpak'), Source('Flatpak apps', check_flatpak, lambda _: [['flatpak', 'update']])),
+        (CLAUDE.exists() and has('npm'), Source(
+            'Claude Code', lambda: npm_latest(CLAUDE, '@anthropic-ai/claude-code'),
+            lambda _: [[str(CLAUDE), 'update']])),
+        (has('npm') and Path('/usr/lib/node_modules').is_dir(), Source(
+            'npm tools, system', lambda: check_npm_system(config.npm_pinned),
+            lambda found: [['sudo', '/usr/bin/npm', 'install', '-g', '--prefix', '/usr',
+                            *(f'{u.name}@{u.new}' for u in found)]])),
+        (has('npm') and (HOME / '.local/lib/node_modules').is_dir(), Source(
+            'npm tools, yours', lambda: check_npm_user(config.npm_pinned),
+            lambda found: [['npm', 'install', '-g', '--prefix', str(HOME / '.local'),
+                            *(f'{u.name}@{u.new}' for u in found)]])),
+        (BUN.exists() and has('npm'), Source(
+            'Bun', lambda: npm_latest(BUN, 'bun'), lambda _: [[str(BUN), 'upgrade']])),
+        (has('rustup'), Source('Rust', check_rust, lambda _: [['rustup', 'update']])),
+        (has('cargo'), Source('Cargo tools', check_cargo,
+                              lambda found: [['cargo', 'install', '--locked', *(u.name for u in found)]])),
+        (has('uv'), Source('uv tools', check_uv,
+                           lambda found: [['uv', 'tool', 'upgrade', *(u.name for u in found)]])),
+        (SDKMANAGER.exists(), Source(
+            'Android SDK', check_android,
+            lambda _: [['env', *(f'{k}={v}' for k, v in sdk_env().items()), str(SDKMANAGER), '--update']])),
+        (bool(repos), Source(
+            'Git checkouts', lambda: check_repos(repos),
+            lambda found: [['git', '-C', str(by_name[u.name]), 'pull', '--ff-only'] for u in found])),
+        (has('caelestia') and (CAELESTIA_DOTS / '.git').exists(), Source(
+            'Caelestia config', check_caelestia, lambda _: [['caelestia', 'update']], optional=True,
+            note='Can replace desktop config files. It asks before conflicts.')),
+        (has('fwupdmgr'), Source('Firmware', check_firmware, lambda _: [['fwupdmgr', 'update']], optional=True,
+                                 note='Keep the charger connected. It may need a restart.')),
+    ]
+    return [source for available, source in candidates
+            if available and source.name not in config.skip]
+
+
+def run_check(source: Source) -> None:
+    try:
+        source.updates = source.check()
+    except CheckError as error:
+        source.state, source.error = 'failed', str(error)
+    except Exception as error:  # One broken parser must not take down the other checks.
+        source.state, source.error = 'failed', f'{type(error).__name__}: {error}'
+    else:
+        source.state = 'ready' if source.updates else 'current'
+        source.selected = bool(source.updates) and not source.optional
+
+
+# --- Things worth knowing -----------------------------------------------------
+
+def arch_news() -> list[str]:
+    """Headlines published since the last full upgrade."""
+    try:
+        log = Path('/var/log/pacman.log').read_text(errors='replace')
+        last = re.findall(r'^\[([^\]]+)\] \[PACMAN\] starting full system upgrade', log, re.M)
+        if not last:
+            return []
+        since = datetime.strptime(last[-1], '%Y-%m-%dT%H:%M:%S%z')
+        items = ET.fromstring(fetch('https://archlinux.org/feeds/news/')).iter('item')
+        return [i.findtext('title', '') for i in items if parsedate_to_datetime(i.findtext('pubDate', '')) > since]
+    except (OSError, ValueError, ET.ParseError, CheckError):
+        return []
+
+
+def on_mobile_data() -> bool:
+    """True when traffic leaves through a tethered iPhone or a connection marked metered."""
+    try:
+        device = re.search(r'\bdev (\S+)', capture('ip', 'route', 'get', '1.1.1.1', timeout=5))
+        if not device:
+            return False
+        driver = Path(f'/sys/class/net/{device[1]}/device/driver')
+        metered = capture('nmcli', '-g', 'GENERAL.METERED', 'device', 'show', device[1], timeout=5)
+        return (driver.exists() and driver.resolve().name == 'ipheth') or metered.startswith('yes')
+    except CheckError:
+        return False
+
+
+def after_notes() -> list[str]:
+    notes = []
+    if not Path(f'/usr/lib/modules/{os.uname().release}').is_dir():
+        notes.append('The kernel was updated. Restart before you hibernate or plug in new devices.')
+    try:
+        pending = capture('pacdiff', '--output', timeout=20).splitlines()
+    except CheckError:
+        pending = []
+    if pending:
+        notes.append(f'{len(pending)} config file{"s" * (len(pending) != 1)} to merge. Run: sudo pacdiff')
+    return notes
+
+
+# --- Drawing ------------------------------------------------------------------
+
+def palette() -> dict[str, str]:
+    """Caelestia's current colors, or the terminal's own when they are unavailable."""
+    try:
+        c = json.loads((HOME / '.local/state/caelestia/scheme.json').read_text())['colours']
+        return {'accent': f'#{c["primary"]}', 'text': f'#{c["onSurface"]}', 'dim': f'#{c["onSurfaceVariant"]}',
+                'faint': f'#{c["outline"]}', 'bad': f'#{c["error"]}'}
+    except (OSError, ValueError, KeyError):
+        return {'accent': 'magenta', 'text': 'default', 'dim': 'bright_black', 'faint': 'bright_black', 'bad': 'red'}
+
+
+C = palette()
+console = Console(highlight=False)
+
+
+def plural(count: int, word: str = 'update') -> str:
+    return f'{count} {word}{"" if count == 1 else "s"}'
+
+
+class Picker:
+    """The check screen and the update list. `run` returns the chosen sources."""
+
+    def __init__(self, items: list[Source]):
+        self.items, self.cursor, self.message = items, 0, ''
+        self.news: list[str] = []
+        self.mobile = False
+
+    @property
+    def checking(self) -> int:
+        return sum(s.state == 'checking' for s in self.items)
+
+    def row(self, index: int, source: Source) -> tuple[Text, Text, Text]:
+        focused = index == self.cursor
+        if source.state == 'checking':
+            mark, status = Text(SPIN[int(time.time() * 12) % len(SPIN)], C['faint']), Text('Checking', C['faint'])
+        elif source.state == 'failed':
+            mark, status = Text('!', C['bad']), Text('Could not check', C['bad'])
+        elif source.state == 'current':
+            mark, status = Text('✓', C['faint']), Text('Up to date', C['faint'])
+        else:
+            mark = Text('●' if source.selected else '○', C['accent'] if source.selected else C['dim'])
+            status = Text(plural(len(source.updates)), C['accent'] if source.selected else C['dim'])
+        name = Text(source.name, f'bold {C["text"]}' if focused else C['text'] if source.updates else C['dim'])
+        return Text('›' if focused else ' ', C['accent']) + Text(' ') + mark, name, status
+
+    def details(self, room: int) -> Group:
+        source = self.items[self.cursor]
+        lines: list[Text | Table] = []
+        if source.state == 'failed':
+            lines.append(Text(source.error, C['bad']))
+        if source.note and source.updates:
+            lines.append(Text(source.note, C['dim']))
+            room -= 1
+        if source.updates:
+            table = Table.grid(padding=(0, 2))
+            table.add_column(no_wrap=True, overflow='ellipsis', max_width=34)
+            table.add_column(no_wrap=True, overflow='ellipsis', style=C['faint'], max_width=20)
+            table.add_column(no_wrap=True, overflow='ellipsis', style=C['dim'], max_width=20)
+            fits = len(source.updates) <= room
+            for u in source.updates[:room if fits else max(room - 1, 0)]:
+                table.add_row(Text(u.name, C['text']), u.old, u.new)
+            lines.append(table)
+            if not fits:
+                lines.append(Text(f'and {len(source.updates) - max(room - 1, 0)} more', C['faint']))
+        return Group(*lines)
+
+    def render(self) -> Group:
+        ready = [s for s in self.items if s.updates]
+        total = sum(len(s.updates) for s in ready)
+        failed = sum(s.state == 'failed' for s in self.items)
+        if self.checking:
+            title = f'Checking for updates, {len(self.items) - self.checking} of {len(self.items)}'
+        elif total:
+            title = f'{plural(total)} available'
+        else:
+            title = 'No updates found' if failed else 'Everything is up to date'
+        if failed and not self.checking:
+            title += f', {plural(failed, "check")} failed'
+        rows = Table.grid(padding=(0, 2))
+        rows.add_column(width=3)
+        rows.add_column(min_width=20)
+        rows.add_column()
+        for index, source in enumerate(self.items):
+            rows.add_row(*self.row(index, source))
+
+        notices = []
+        if self.mobile:
+            notices.append(Text('You are on mobile data.', C['bad']))
+        notices += [Text(f'Arch news: {title}', C['bad'], no_wrap=True, overflow='ellipsis') for title in self.news[:3]]
+        used = 1 + 1 + len(self.items) + 1 + (len(notices) + 1 if notices else 0) + 2 + 2
+        chosen = sum(len(s.updates) for s in self.items if s.selected)
+        if self.message:
+            keys = Text(self.message, C['accent'])
+        elif self.checking:
+            keys = Text('q quit', C['faint'])
+        elif total:
+            hints = ('    space  select    a  all    ↑↓  move    r  recheck    q  quit' if console.width >= 88
+                     else '   space select   a all   q quit')
+            keys = Text.assemble((f'enter  install {chosen}', C['accent'] if chosen else C['faint']),
+                                 (hints, C['faint']))
+        else:
+            keys = Text('r  recheck    q  quit', C['faint'])
+        parts: list[Text | Table | Group] = [Text(title, f'bold {C["accent"]}'), Text(), rows, Text()]
+        if notices:
+            parts += [*notices, Text()]
+        room = console.height - used
+        if room > 0:
+            parts += [self.details(room), Text()]
+        return Group(Padding(Group(*parts, keys), (1, 3, 0, 3)))
+
+    def start_checks(self, pool: ThreadPoolExecutor) -> None:
+        for source in self.items:
+            source.state, source.updates, source.error, source.selected = 'checking', [], '', False
+            pool.submit(run_check, source)
+
+    def press(self, key: str) -> str | None:
+        """Apply one key. Returns 'run' or 'quit' when the screen should close."""
+        source = self.items[self.cursor]
+        self.message = ''
+        if key in ('q', '\x03', '\x1b'):
+            return 'quit'
+        if key in ('up', 'k'):
+            self.cursor = (self.cursor - 1) % len(self.items)
+        elif key in ('down', 'j'):
+            self.cursor = (self.cursor + 1) % len(self.items)
+        elif key == ' ' and source.updates:
+            source.selected = not source.selected
+        elif key == 'a':
+            # Optional sources stay a deliberate, separate choice.
+            normal = [s for s in self.items if s.updates and not s.optional]
+            turn_on = not all(s.selected for s in normal)
+            for s in normal:
+                s.selected = turn_on
+        elif key in ('\r', '\n') and not self.checking:
+            if any(s.selected for s in self.items):
+                return 'run'
+            self.message = 'Nothing is selected. Press space to choose.'
+        elif key == 'r' and not self.checking:
+            return 'recheck'
+        return None
+
+    def run(self) -> list[Source]:
+        pool = ThreadPoolExecutor(len(self.items) + 1)
+        fd, old = sys.stdin.fileno(), termios.tcgetattr(sys.stdin)
+
+        def side_checks() -> None:
+            self.mobile = on_mobile_data()
+            self.news = arch_news()
+
+        pool.submit(side_checks)
+        self.start_checks(pool)
+        jumped = False
+        try:
+            tty.setcbreak(fd)
+            with Live(self.render(), console=console, screen=True, auto_refresh=False) as live:
+                while True:
+                    if not self.checking and not jumped:
+                        self.cursor = next((i for i, s in enumerate(self.items) if s.updates), self.cursor)
+                        jumped = True
+                    live.update(self.render(), refresh=True)
+                    if not select.select([fd], [], [], 0.08)[0]:
+                        continue
+                    data = os.read(fd, 32).decode(errors='ignore')
+                    arrows = {'\x1b[A': 'up', '\x1bOA': 'up', '\x1b[B': 'down', '\x1bOB': 'down'}
+                    for key in [arrows[data]] if data in arrows else [data] if data.startswith('\x1b') else data:
+                        action = self.press(key)
+                        if action == 'run':
+                            return [s for s in self.items if s.selected]
+                        if action == 'quit':
+                            return []
+                        if action == 'recheck':
+                            self.start_checks(pool)
+                            jumped = False
+        except KeyboardInterrupt:
+            return []
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            pool.shutdown(wait=False, cancel_futures=True)
+
+
+# --- Installing ---------------------------------------------------------------
+
+def install(chosen: list[Source]) -> None:
+    for number, source in enumerate(chosen, 1):
+        arch = next((s for s in chosen if s.name == 'Arch packages'), None)
+        if source.name == 'AUR packages' and arch and arch.result != 'done':
+            # Building against half-updated libraries breaks packages.
+            source.result = 'skipped'
+            continue
+        console.print()
+        console.print(Text.assemble((source.name, f'bold {C["accent"]}'),
+                                    (f'   {number} of {len(chosen)}', C['faint'])))
+        source.result = 'done'
+        for command in source.commands(source.updates):
+            console.print(Text(' '.join(command), C['faint']), soft_wrap=True)
+            try:
+                code = subprocess.run(command).returncode
+            except KeyboardInterrupt:
+                code = 130
+            except OSError as error:
+                console.print(Text(str(error), C['bad']))
+                code = 1
+            if code:
+                source.result = 'stopped' if code in (130, -2) else 'failed'
+                break
+        if source.result == 'stopped':
+            for rest in chosen[number:]:
+                rest.result = 'skipped'
+            break
+
+
+def summary(chosen: list[Source], seconds: float) -> int:
+    words = {'done': ('✓', 'Updated', C['accent']), 'failed': ('!', 'Failed', C['bad']),
+             'stopped': ('!', 'Stopped', C['bad']), 'skipped': ('○', 'Skipped', C['dim'])}
+    good = all(s.result == 'done' for s in chosen)
+    minutes, rest = divmod(round(seconds), 60)
+    took = f'{minutes}m {rest}s' if minutes else f'{rest}s'
+    table = Table.grid(padding=(0, 2))
+    for source in chosen:
+        mark, word, color = words[source.result]
+        table.add_row(Text(mark, color), Text(source.name, C['text']), Text(word, color),
+                      Text(plural(len(source.updates)), C['faint']))
+    notes = [Text(note, C['text']) for note in after_notes()]
+    console.print(Padding(Group(
+        Text.assemble(('All done' if good else 'Finished with problems', f'bold {C["accent"] if good else C["bad"]}'),
+                      (f'   {took}', C['faint'])),
+        Text(), table, *([Text(), *notes] if notes else [])), (1, 3)))
+    return 0 if good else 1
+
+
+def report(items: list[Source]) -> int:
+    """Plain list for --check, and for output that is not a terminal."""
+    with ThreadPoolExecutor(len(items)) as pool:
+        list(pool.map(run_check, items))
+    for source in items:
+        if source.state == 'failed':
+            console.print(f'{source.name}: could not check, {source.error}', markup=False)
+        elif source.updates:
+            console.print(f'{source.name}: {plural(len(source.updates))}', markup=False)
+            for u in source.updates:
+                console.print(f'  {u.name} {u.old} -> {u.new}', markup=False)
+        else:
+            console.print(f'{source.name}: up to date', markup=False)
+    return 1 if any(s.state == 'failed' for s in items) else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog='updateall', description='Update everything on this PC.')
+    parser.add_argument('-c', '--check', action='store_true', help='list available updates and change nothing')
+    parser.add_argument('-y', '--yes', action='store_true',
+                        help='skip the picker and install all normal updates; updaters still ask their questions')
+    args = parser.parse_args()
+    if os.geteuid() == 0:
+        sys.exit('Run updateall as your normal user. It asks for your password when needed.')
+    items = sources(load_config())
+    if not items:
+        sys.exit('Found nothing to check.')
+    if args.check:
+        return report(items)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit('updateall needs a terminal. Use --check for a plain list.')
+    if args.yes:
+        with console.status(Text('Checking for updates', C['dim']), spinner_style=C['accent']), \
+                ThreadPoolExecutor(len(items)) as pool:
+            list(pool.map(run_check, items))
+        for source in items:
+            if source.state == 'failed':
+                console.print(Text(f'Could not check {source.name}: {source.error}', C['bad']))
+        chosen = [s for s in items if s.selected]
+        if not chosen:
+            console.print(Text('Nothing to install.', C['accent']))
+            return 1 if any(s.state == 'failed' for s in items) else 0
+    else:
+        chosen = Picker(items).run()
+        if not chosen:
+            # Pending checks run in threads. Leave without waiting for slow ones.
+            sys.stdout.flush()
+            os._exit(0)
+    started = time.monotonic()
+    install(chosen)
+    return summary(chosen, time.monotonic() - started)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
