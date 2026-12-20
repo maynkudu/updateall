@@ -98,3 +98,7 @@ git_repos = ["~/.oh-my-zsh/custom/plugins/*"]
 The Android SDK is found through `ANDROID_HOME`, then `/opt/android-sdk`, then `~/Android/Sdk`.
 
 Colors come from [Caelestia](https://github.com/caelestia-dots/shell) when its scheme file exists, and from your terminal palette otherwise.
+
+## License
+
+[MIT](LICENSE)
