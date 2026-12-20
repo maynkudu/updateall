@@ -338,7 +338,8 @@ def after_notes() -> list[str]:
     if not Path(f'/usr/lib/modules/{os.uname().release}').is_dir():
         notes.append('The kernel was updated. Restart before you hibernate or plug in new devices.')
     try:
-        pending = capture('pacdiff', '--output', timeout=20).splitlines()
+        # pacdiff also lists .pacsave files, which are leftovers from removed packages.
+        pending = [f for f in capture('pacdiff', '--output', timeout=20).splitlines() if f.endswith('.pacnew')]
     except CheckError:
         pending = []
     if pending:
