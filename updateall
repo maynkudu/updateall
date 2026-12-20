@@ -154,14 +154,17 @@ def check_rust() -> list[Update]:
 
 
 def check_cargo() -> list[Update]:
+    def key(version: str) -> tuple[int, ...]:
+        return tuple(int(n) for n in re.findall(r'\d+', version.partition('+')[0])[:3])
+
     updates = []
     for name, old in re.findall(r'^(\S+) v([^\s:]+):', capture('cargo', 'install', '--list'), re.M):
-        key = name.lower()
-        prefix = {1: '1', 2: '2', 3: f'3/{key[0]}'}.get(len(key), f'{key[:2]}/{key[2:4]}')
-        versions = [json.loads(line) for line in fetch(f'https://index.crates.io/{prefix}/{key}').splitlines()]
-        stable = [v['vers'] for v in versions if not v['yanked'] and '-' not in v['vers']]
-        if stable and stable[-1] != old:
-            updates.append(Update(name, old, stable[-1]))
+        versions = json.loads(fetch(f'https://crates.io/api/v1/crates/{name}'))['versions']
+        # A crate can turn into a library. Only offer versions that still contain a program.
+        programs = [v['num'] for v in versions if v['bin_names'] and not v['yanked'] and '-' not in v['num']]
+        new = max(programs, key=key, default=old)
+        if key(new) > key(old):
+            updates.append(Update(name, old, new))
     return updates
 
 
@@ -270,7 +273,7 @@ def sources(config: Config) -> list[Source]:
             'Bun', lambda: npm_latest(BUN, 'bun'), lambda _: [[str(BUN), 'upgrade']])),
         (has('rustup'), Source('Rust', check_rust, lambda _: [['rustup', 'update']])),
         (has('cargo'), Source('Cargo tools', check_cargo,
-                              lambda found: [['cargo', 'install', '--locked', *(u.name for u in found)]])),
+                              lambda found: [['cargo', 'install', '--locked', *(f'{u.name}@{u.new}' for u in found)]])),
         (has('uv'), Source('uv tools', check_uv,
                            lambda found: [['uv', 'tool', 'upgrade', *(u.name for u in found)]])),
         (SDKMANAGER.exists(), Source(
